@@ -1193,8 +1193,8 @@ private:
     }
 
     // Clean System INIs: removes overlays.ini and packages.ini entries for overlays and packages
-    // that are no longer installed (or aren't ones: a packages folder's "lang"), their keys that are
-    // no longer used, and config.ini keys that are no longer used.
+    // that are no longer installed (or aren't ones: a packages folder's "lang"), and config.ini
+    // keys that are no longer used.
     [[gnu::noinline]]
     static void cleanStaleIniEntries() {
         // Old config.ini keys (haptic_feedback stays for now: older overlays still read it, and
@@ -1227,9 +1227,6 @@ private:
                 const std::string path = dir + it->first;
                 if (it->first.empty() ||
                     (packages ? (isDirectory(path) && !isNotPackageFolder(it->first.c_str())) : isFile(path))) {
-                    // custom_name / custom_version: replaced by the lang folders
-                    if (it->second.erase("custom_name") + it->second.erase("custom_version"))
-                        changed = true;
                     ++it;
                 } else {
                     it = ini.erase(it);
@@ -8451,6 +8448,8 @@ public:
                     overlaySection[HIDE_STR] = FALSE_STR;
                     overlaySection[USE_LAUNCH_ARGS_STR] = FALSE_STR;
                     overlaySection[LAUNCH_ARGS_STR].clear();
+                    overlaySection["custom_name"].clear();
+                    overlaySection["custom_version"].clear();
                     overlaysNeedsUpdate = true;
     
                     // Build entry key with single allocation
@@ -8478,8 +8477,11 @@ public:
                         
                         const std::string& priority = (it->second.find(PRIORITY_STR) != it->second.end()) ? formatPriorityString(it->second[PRIORITY_STR]) : "0020";
                         const std::string& starred = getValueOrDefault(it->second, STAR_STR, FALSE_STR);
-                        const std::string& assignedName = listName(overlayTranslations, overlayName);
-                        const std::string& assignedVersion = overlayVersion;
+                        const std::string& customName = getValueOrDefault(it->second, "custom_name", "");
+                        const std::string& customVersion = getValueOrDefault(it->second, "custom_version", "");
+                        const std::string& translatedName = listName(overlayTranslations, overlayName);
+                        const std::string& assignedName = !customName.empty() ? customName : translatedName;
+                        const std::string& assignedVersion = !customVersion.empty() ? customVersion : overlayVersion;
                         const bool forceAMS110Support = getValueOrDefault(it->second, "force_support", FALSE_STR) == TRUE_STR;
     
                         // Build entry key with single allocation
@@ -8785,6 +8787,8 @@ public:
                         packageSection[USE_BOOT_PACKAGE_STR] = TRUE_STR;
                         packageSection[USE_EXIT_PACKAGE_STR] = TRUE_STR;
                         packageSection[USE_QUICK_LAUNCH_STR] = FALSE_STR;
+                        packageSection["custom_name"].clear();
+                        packageSection["custom_version"].clear();
                         packagesNeedsUpdate = true;
                 
                         const std::string& assignedName = listName(rootTranslations, headerTitle.empty() ? packageName : headerTitle);
@@ -8806,8 +8810,11 @@ public:
                             
                             const std::string priority = (packageIt->second.find(PRIORITY_STR) != packageIt->second.end()) ? formatPriorityString(packageIt->second[PRIORITY_STR]) : "0020";
                             const std::string starred = (packageIt->second.find(STAR_STR) != packageIt->second.end()) ? packageIt->second[STAR_STR] : FALSE_STR;
-                            const std::string& assignedName = listName(rootTranslations, headerTitle.empty() ? packageName : headerTitle);
-                            const std::string& assignedVersion = headerVersion;
+                            const std::string customName = getValueOrDefault(packageIt->second, "custom_name", "");
+                            const std::string customVersion = getValueOrDefault(packageIt->second, "custom_version", "");
+                            const std::string& translatedName = listName(rootTranslations, headerTitle.empty() ? packageName : headerTitle);
+                            const std::string& assignedName = !customName.empty() ? customName : translatedName;
+                            const std::string& assignedVersion = !customVersion.empty() ? customVersion : headerVersion;
                             
                             std::string entry;
                             entry.reserve(128);
@@ -9658,8 +9665,9 @@ public:
                 const ReturnContext& leaf = restoreData.leaf;
 
                 // Prime the header title/version/color cache exactly as MainMenu's package-list
-                // click handler does (the package's own ini header, falling back to the folder
-                // name, translated by the packages folder's lang/) before landing on the leaf.
+                // click handler does (packages.ini custom_name, then the packages folder's lang/,
+                // the package's own ini header, falling back to the folder name) before landing on
+                // the leaf.
                 // This restore can drop directly onto a nested dropdown/sub-menu level, which —
                 // unlike normal navigation from MainMenu — never runs the code that would
                 // otherwise prime this cache, leaving the header stale/wrong (falling through to
@@ -9690,11 +9698,20 @@ public:
                     const std::string iniFileName = rootFrame.packageName.empty() ? PACKAGE_FILENAME : rootFrame.packageName;
                     const PackageHeader packageHeader = getPackageHeaderFromIni(rootFrame.packagePath + iniFileName);
 
+                    const auto packagesIniData = getParsedDataFromIniFile(PACKAGES_INI_FILEPATH);
+                    std::string customName, customVersion;
+                    auto packageIt = packagesIniData.find(folderName);
+                    if (packageIt != packagesIniData.end()) {
+                        customName    = getValueOrDefault(packageIt->second, "custom_name", "");
+                        customVersion = getValueOrDefault(packageIt->second, "custom_version", "");
+                    }
+
                     readListTranslations();
-                    packageRootLayerTitle = listName(rootTranslations, packageHeader.title.empty() ? folderName : packageHeader.title);
+                    packageRootLayerTitle = !customName.empty() ? customName :
+                                             listName(rootTranslations, packageHeader.title.empty() ? folderName : packageHeader.title);
                     if (!packageHeader.display_title.empty())
                         packageRootLayerTitle = packageHeader.display_title;
-                    packageRootLayerVersion = packageHeader.version;
+                    packageRootLayerVersion = !customVersion.empty() ? customVersion : packageHeader.version;
                     packageRootLayerColor   = packageHeader.color;
                     packageRootLayerName    = folderName;
                 }
@@ -9752,10 +9769,19 @@ public:
                     removeQuotes(packageHeader.version);
                 }
                 
-                // Final name (translated, as listed) and version (same logic as main menu)
+                // Final name (packages.ini custom_name, then translated, as listed) and version
+                // (same logic as main menu)
                 readListTranslations();
-                const std::string assignedOverlayName = listName(rootTranslations, packageHeader.title.empty() ? selectedPackage : packageHeader.title);
-                const std::string& assignedOverlayVersion = packageHeader.version;
+                const auto packagesIniData = getParsedDataFromIniFile(PACKAGES_INI_FILEPATH);
+                std::string customName, customVersion;
+                auto packageIt = packagesIniData.find(selectedPackage);
+                if (packageIt != packagesIniData.end()) {
+                    customName    = getValueOrDefault(packageIt->second, "custom_name", "");
+                    customVersion = getValueOrDefault(packageIt->second, "custom_version", "");
+                }
+                const std::string assignedOverlayName = !customName.empty() ? customName :
+                    listName(rootTranslations, packageHeader.title.empty() ? selectedPackage : packageHeader.title);
+                const std::string& assignedOverlayVersion = !customVersion.empty() ? customVersion : packageHeader.version;
                 
                 runPackageBootCommands(packageFilePath, selectedPackage);
                 loadPackageTranslations(packageFilePath);
