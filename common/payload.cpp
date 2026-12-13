@@ -22,6 +22,7 @@
 #include "ini_funcs.hpp"  // Changed from "ini.h"
 
 #include <unistd.h>
+#include <cstdlib>
 #include <cstring>
 #include <dirent.h>
 #include <span>
@@ -30,21 +31,27 @@ namespace Payload {
 
     namespace {
 
+        /* Frees the payload buffer (allocated by LoadPayload). */
+        void FreePayload() {
+            free(g_reboot_payload);
+            g_reboot_payload = nullptr;
+        }
+
         void RebootToPayload() {
-            /* Try reboot with safe ams bpc api. */
+            /* Try reboot with safe ams bpc api: the payload runs on the next reboot, which the
+               caller requests once its SD card is unmounted. */
             Result rc = amsBpcInitialize();
             if (R_SUCCEEDED(rc)) {
                 rc = amsBpcSetRebootPayload(g_reboot_payload, IRAM_PAYLOAD_MAX_SIZE);
-                if (R_SUCCEEDED(rc)) {
-                    Payload::StageUsbPdTeardown();
-                    spsmShutdown(true);
-                }
                 amsBpcExit();
             }
             
             /* Fallback to old smc reboot to payload. */
             if (R_FAILED(rc))
                 smc_reboot_to_payload();
+
+            /* Handed over (copied by ams, or into IRAM): not needed any more. */
+            FreePayload();
         }
 
         // Refactored to use ini_funcs.cpp methods instead of callback
@@ -72,7 +79,7 @@ namespace Payload {
                 // Only add if not already in the list
                 if (!found) {
                     // Index is based on the combined list size + 1 (matching original behavior)
-                    newConfigs.emplace_back(sectionName, existingConfigs.size() + newConfigs.size() + 1);
+                    newConfigs.emplace_back(sectionName, existingConfigs.size() + newConfigs.size() + 1, iniPath);
                 }
             }
             
@@ -108,29 +115,33 @@ namespace Payload {
         }
 
         bool LoadPayload(const char* path, bool hekate) {
-            /* Clear payload buffer. */
-            __builtin_memset(g_reboot_payload, 0xFF, sizeof(g_reboot_payload));
-
             /* Open payload. */
             auto const file = fopen(path, "r");
             if (file == nullptr)
                 return false;
 
-            /* Read payload to buffer. */
-            auto const ret = fread(g_reboot_payload, 1, sizeof(g_reboot_payload), file);
+            /* The payload buffer, only while a reboot is set up (144 KB the overlay doesn't hold otherwise). */
+            if (!g_reboot_payload)
+                g_reboot_payload = static_cast<u8 *>(aligned_alloc(0x1000, IRAM_PAYLOAD_MAX_SIZE));
+            bool ok = g_reboot_payload != nullptr;
+
+            if (ok) {
+                /* Clear payload buffer, then read payload to it. */
+                __builtin_memset(g_reboot_payload, 0xFF, IRAM_PAYLOAD_MAX_SIZE);
+                auto const ret = fread(g_reboot_payload, 1, IRAM_PAYLOAD_MAX_SIZE, file);
+
+                /* Verify payload loaded successfully (a read error part way leaves it cut short), and
+                   check it has hekate magic if asked. */
+                ok = ret != 0 && !ferror(file) &&
+                     (!hekate || *(u32 *)(g_reboot_payload + Payload::MagicOffset) == Payload::Magic);
+            }
 
             /* Close file. */
             fclose(file);
 
-            /* Verify payload loaded successfully. */
-            if (ret == 0)
-                return false;
-
-            /* Check if payload has hekate magic. */
-            if (hekate && *(u32 *)(g_reboot_payload + Payload::MagicOffset) != Payload::Magic)
-                return false;
-
-            return true;
+            if (!ok)
+                FreePayload();
+            return ok;
         }
 
         bool LoadHekatePayload() {
@@ -281,6 +292,10 @@ namespace Payload {
                 storage->autoboot_list = autoboot_list;
             });
         } else {
+            /* The reboot reason has 4 bits for the entry: 16 and up can't be reached. */
+            if (config.index > 0xf)
+                return false;
+
             Max77620Rtc::rtc_reboot_reason_t rr {.dec = {
                 .reason = Max77620Rtc::REBOOT_REASON_SELF,
                 .autoboot_idx = static_cast<u16>(config.index & 0xf),
